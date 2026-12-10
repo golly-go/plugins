@@ -3,7 +3,7 @@ module github.com/golly-go/plugins/kafka
 go 1.26
 
 require (
-	github.com/golly-go/golly v0.9.7
+	github.com/golly-go/golly v0.9.8
 	github.com/segmentio/encoding v0.5.3
 	github.com/stretchr/testify v1.11.1
 	github.com/twmb/franz-go v1.20.1

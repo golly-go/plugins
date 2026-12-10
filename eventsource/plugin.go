@@ -165,22 +165,33 @@ func DefaultEngine() *Engine {
 }
 
 func GetEngine(tracker any) *Engine {
-	ctx, ok := tracker.(context.Context)
-	if !ok || ctx == nil {
-		goto cont
+	var app *golly.Application
+
+	switch t := tracker.(type) {
+	case golly.AppTracker: // *golly.Context, *golly.WebContext, *golly.Application
+		if ctx, ok := t.(context.Context); ok {
+			if e, ok := ctx.Value(engineKey).(*Engine); ok && e != nil {
+				return e
+			}
+		}
+		app = t.Application()
+	case context.Context:
+		if e, ok := t.Value(engineKey).(*Engine); ok && e != nil {
+			return e
+		}
 	}
 
-	if e, ok := ctx.Value(engineKey).(*Engine); ok && e != nil {
-		return e
+	// A plain context, nil, or a tracker with no app: use the global app,
+	// as GetPlugin did before v0.9.8.
+	if app == nil {
+		app = golly.App()
 	}
 
-cont:
-	p := golly.GetPlugin[*EventsourcePlugin](tracker, PluginName)
-	if p == nil {
-		return nil
+	if p := golly.GetPluginFromApp[*EventsourcePlugin](app, PluginName); p != nil {
+		return p.engine
 	}
 
-	return p.engine
+	return nil
 }
 
 func FromApp(app *golly.Application) *Engine {
