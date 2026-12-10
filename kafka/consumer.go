@@ -100,9 +100,13 @@ type consumerHandle struct {
 	// ctx/cancel are derived from the manager's context when this handle is
 	// started. Cancelling them stops only this subscription - unlike the
 	// manager's own context, which stops every subscription at once.
+	// Cancelling ctx stops polling; the record being handled still finishes.
 	ctx    context.Context
 	cancel context.CancelFunc
-	done   chan struct{} // closed when run() returns, so unsubscribe can wait for cleanup
+	// workCtx is passed to Handler and used for commits. It is the manager's
+	// and is cancelled only when a drain deadline passes.
+	workCtx context.Context
+	done    chan struct{} // closed when run() returns, so unsubscribe can wait for cleanup
 }
 
 // run is the main polling loop for a consumer. It continuously polls Kafka for messages,
@@ -226,6 +230,10 @@ func (h *consumerHandle) poll(ctx context.Context) (kgo.Fetches, error) {
 // processFetches handles all records in a fetch result. On a Handler error
 // it stops, commits the records handled before the failure, and returns the
 // failed record. handled counts records whose Handler succeeded.
+//
+// Once ctx (the stop signal) is done it handles no further records, commits
+// those already handled, and returns ctx's error; the rest are redelivered to
+// the group's next owner.
 func (h *consumerHandle) processFetches(ctx context.Context, fetches kgo.Fetches, log *golly.Entry) (failed *kgo.Record, handled int, err error) {
 	if fetches.NumRecords() == 0 {
 		return nil, 0, nil
@@ -236,9 +244,13 @@ func (h *consumerHandle) processFetches(ctx context.Context, fetches kgo.Fetches
 		for _, record := range fetch.Topics {
 			for _, partition := range record.Partitions {
 				for _, r := range partition.Records {
-					if err := h.processRecord(ctx, r); err != nil {
+					if err := ctx.Err(); err != nil {
+						h.commitHandled(fetches, handled, log)
+						return nil, handled, err
+					}
+					if err := h.processRecord(h.workCtx, r); err != nil {
 						// On error, we stop processing this batch to preserve offset order
-						h.commitHandled(ctx, fetches, handled, log)
+						h.commitHandled(fetches, handled, log)
 						return r, handled, err
 					}
 					handled++
@@ -249,7 +261,7 @@ func (h *consumerHandle) processFetches(ctx context.Context, fetches kgo.Fetches
 
 	// Commit all records in this fetch at once for efficiency
 	if h.groupID != "" {
-		if err := h.client.CommitRecords(ctx, fetches.Records()...); err != nil {
+		if err := h.client.CommitRecords(h.workCtx, fetches.Records()...); err != nil {
 			log.Warnf("failed to commit offsets for batch: %v", err)
 			// We don't return error here because the messages were processed successfully.
 			// The next commit will include these offsets anyway.
@@ -265,9 +277,9 @@ func (h *consumerHandle) processFetches(ctx context.Context, fetches kgo.Fetches
 }
 
 // commitHandled commits the first n records of fetches (those handled before
-// a failure) so a restart redelivers only the failed record onwards. Error
-// path only, so the slice allocation is fine.
-func (h *consumerHandle) commitHandled(ctx context.Context, fetches kgo.Fetches, n int, log *golly.Entry) {
+// a failure or stop) so only the unhandled records are redelivered. Error and
+// stop paths only, so the slice allocation is fine.
+func (h *consumerHandle) commitHandled(fetches kgo.Fetches, n int, log *golly.Entry) {
 	if h.groupID == "" || n == 0 {
 		return
 	}
@@ -277,8 +289,8 @@ func (h *consumerHandle) commitHandled(ctx context.Context, fetches kgo.Fetches,
 			done = append(done, r)
 		}
 	})
-	if err := h.client.CommitRecords(ctx, done...); err != nil {
-		log.Warnf("failed to commit offsets before restart: %v", err)
+	if err := h.client.CommitRecords(h.workCtx, done...); err != nil {
+		log.Warnf("failed to commit handled offsets: %v", err)
 	}
 }
 
@@ -378,12 +390,16 @@ func (h *consumerHandle) logger() *golly.Entry {
 type ConsumerManager struct {
 	config    Config
 	consumers map[string]*consumerHandle
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	mu        sync.RWMutex
-	running   atomic.Bool
-	nextID    atomic.Uint64
+	// ctx is cancelled by Stop so consumers stop polling. workCtx is the
+	// handler and commit context, cancelled only when a drain deadline passes.
+	ctx      context.Context
+	cancel   context.CancelFunc
+	workCtx  context.Context
+	cancelWk context.CancelFunc
+	wg       sync.WaitGroup
+	mu       sync.RWMutex
+	running  atomic.Bool
+	nextID   atomic.Uint64
 }
 
 // Subscription represents a single call to Subscribe. Use Stop to tear down
@@ -432,7 +448,7 @@ func (cm *ConsumerManager) Start() error {
 		return nil // Already running
 	}
 
-	cm.ctx, cm.cancel = context.WithCancel(context.Background())
+	cm.begin()
 
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
@@ -451,21 +467,51 @@ func (cm *ConsumerManager) Start() error {
 	return errors.Join(errs...)
 }
 
-// Stop gracefully stops all consumers and waits for them to finish.
+// begin creates the manager's stop and work contexts.
+func (cm *ConsumerManager) begin() {
+	cm.ctx, cm.cancel = context.WithCancel(context.Background())
+	cm.workCtx, cm.cancelWk = context.WithCancel(context.Background())
+}
+
+// Stop gracefully stops all consumers and waits for them to finish, however
+// long in-flight handlers take.
 func (cm *ConsumerManager) Stop() error {
+	return cm.StopContext(context.Background())
+}
+
+// StopContext stops polling, lets each consumer finish the record it is
+// handling, commits what was handled, and waits for the consumers to exit.
+// If ctx is done first, handler contexts are cancelled and StopContext
+// returns ctx's error without waiting further; uncommitted records are
+// redelivered to the group.
+func (cm *ConsumerManager) StopContext(ctx context.Context) error {
 	if !cm.running.CompareAndSwap(true, false) {
 		return nil // Already stopped
 	}
 
 	golly.DefaultLogger().Info("[kafka] stopping consumers")
 
-	// Cancel context to signal all consumers to stop
+	// Cancel context to signal all consumers to stop polling
 	if cm.cancel != nil {
 		cm.cancel()
 	}
+	if cm.cancelWk != nil {
+		defer cm.cancelWk()
+	}
 
 	// Wait for all consumer goroutines to exit
-	cm.wg.Wait()
+	exited := make(chan struct{})
+	go func() {
+		cm.wg.Wait()
+		close(exited)
+	}()
+
+	select {
+	case <-exited:
+	case <-ctx.Done():
+		golly.DefaultLogger().Warn("[kafka] drain deadline passed, cancelling in-flight handlers")
+		return ctx.Err()
+	}
 
 	// Close any remaining clients
 	cm.mu.RLock()
@@ -595,6 +641,7 @@ func (cm *ConsumerManager) startConsumer(id string, handle *consumerHandle) erro
 	}
 
 	handle.ctx, handle.cancel = context.WithCancel(cm.ctx)
+	handle.workCtx = cm.workCtx
 
 	// Spawn consumer goroutine
 	cm.wg.Add(1)

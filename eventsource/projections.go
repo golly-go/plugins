@@ -149,6 +149,12 @@ type ProjectionManager struct {
 	stop    chan struct{}
 	wg      sync.WaitGroup
 	running atomic.Bool
+	stopped atomic.Bool
+
+	// gate orders enqueues against Stop: enqueuers hold the read lock from
+	// the running check through the send, so no event lands in a queue after
+	// its worker has drained it and exited.
+	gate sync.RWMutex
 }
 
 // handlerIndex maps event types and topics to handlers. Never mutated after publish.
@@ -316,7 +322,11 @@ func (pm *ProjectionManager) Stop() {
 
 	trace("stopping projection manager, draining events")
 
+	pm.gate.Lock()
+	pm.stopped.Store(true)
 	close(pm.stop)
+	pm.gate.Unlock()
+
 	pm.wg.Wait()
 
 	trace("projection manager stopped")
@@ -353,7 +363,9 @@ func (pm *ProjectionManager) runWorker(idx int) {
 // before this call. A sentinel Job is sent to every worker; when all sentinels
 // are acknowledged we know the queues are fully drained.
 func (pm *ProjectionManager) Wait() {
+	pm.gate.RLock()
 	if !pm.running.Load() {
+		pm.gate.RUnlock()
 		return
 	}
 
@@ -367,6 +379,7 @@ func (pm *ProjectionManager) Wait() {
 			wg.Done()
 		}(wait)
 	}
+	pm.gate.RUnlock()
 	wg.Wait()
 }
 
@@ -390,28 +403,82 @@ func (pm *ProjectionManager) drainWorker(ch chan Job) {
 // preserving per-aggregate event ordering.
 func (pm *ProjectionManager) dispatch(ctx context.Context, evt Event) {
 	if !pm.running.Load() {
-		golly.DefaultLogger().Warnf("projection manager not running, dropping event")
+		pm.dropNotRunning(&evt)
 		return
 	}
 
-	pm.dispatchDetached(golly.ToGollyContext(ctx).Detach(), &evt)
+	pm.dispatchDetached(detachForProjections(ctx), fromProjectionHandler(ctx), &evt)
+}
+
+// projectionCtxKey marks contexts handed to projection handlers.
+type projectionCtxKey struct{}
+
+// detachForProjections detaches ctx for async projection handlers and marks
+// it, so an event dispatched from inside a handler is recognised as such.
+func detachForProjections(ctx context.Context) context.Context {
+	return golly.WithValue(golly.ToGollyContext(ctx).Detach(), projectionCtxKey{}, true)
+}
+
+func fromProjectionHandler(ctx context.Context) bool {
+	marked, _ := ctx.Value(projectionCtxKey{}).(bool)
+	return marked
 }
 
 // dispatchDetached is dispatch with an already-detached ctx, letting Send share one
 // context across a batch. A nil ctx means the caller saw the manager not running.
-func (pm *ProjectionManager) dispatchDetached(detached context.Context, evt *Event) {
-	if detached == nil || !pm.running.Load() {
-		golly.DefaultLogger().Warnf("projection manager not running, dropping event")
+// nested reports whether the caller's own ctx came from a projection handler.
+//
+// When the worker's queue is full the caller blocks until there is room, so
+// write bursts apply backpressure instead of losing events. A dispatch from a
+// projection handler never blocks (it may be waiting on its own queue) and
+// drops the event when the queue is full or Stop is under way.
+func (pm *ProjectionManager) dispatchDetached(detached context.Context, nested bool, evt *Event) {
+	if detached == nil {
+		pm.dropNotRunning(evt)
+		return
+	}
+
+	if nested {
+		if !pm.gate.TryRLock() {
+			pm.dropNotRunning(evt)
+			return
+		}
+	} else {
+		pm.gate.RLock()
+	}
+	defer pm.gate.RUnlock()
+
+	if !pm.running.Load() {
+		pm.dropNotRunning(evt)
 		return
 	}
 
 	idx := aggregateWorkerIndex(evt.AggregateID, pm.numWorkers)
+	job := Job{Ctx: detached, Event: *evt}
 
 	select {
-	case pm.workers[idx] <- Job{Ctx: detached, Event: *evt}:
+	case pm.workers[idx] <- job:
+		return
 	default:
-		golly.DefaultLogger().Errorf("projection queue full (worker %d), dropping event", idx)
 	}
+
+	if nested {
+		golly.DefaultLogger().Errorf("projection queue full (worker %d), dropping event %s (aggregate %s) dispatched from a projection handler",
+			idx, evt.Type, evt.AggregateID)
+		return
+	}
+
+	pm.workers[idx] <- job
+}
+
+// dropNotRunning logs an event the manager cannot accept. After Stop it is a
+// lost event, so it is logged as an error.
+func (pm *ProjectionManager) dropNotRunning(evt *Event) {
+	if pm.stopped.Load() {
+		golly.DefaultLogger().Errorf("projection manager stopped, dropping event %s (aggregate %s)", evt.Type, evt.AggregateID)
+		return
+	}
+	golly.DefaultLogger().Warnf("projection manager not running, dropping event")
 }
 
 // aggregateWorkerIndex returns a stable worker slot for the given aggregate ID.

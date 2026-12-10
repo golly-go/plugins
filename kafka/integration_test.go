@@ -52,7 +52,7 @@ func TestProducerConsumerFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to subscribe: %v", err)
 	}
-	defer sub.Stop()
+	defer func() { _ = sub.Stop() }()
 
 	// Start consumer manager
 	err = consumers.Start()
@@ -97,8 +97,8 @@ messageReceived:
 	}
 
 	// Cleanup
-	consumers.Stop()
-	producer.Stop()
+	_ = consumers.Stop()
+	_ = producer.Stop()
 }
 
 // TestCLIMessageDelivery tests the specific CLI message delivery issue
@@ -143,5 +143,5 @@ func TestCLIMessageDelivery(t *testing.T) {
 	t.Log("CLI message delivery test passed")
 
 	// Cleanup
-	producer.Stop()
+	_ = producer.Stop()
 }

@@ -774,3 +774,109 @@ func TestNewProjectionManager_UsesCurrentDefaults(t *testing.T) {
 		assert.Equal(t, 1000, cap(ch))
 	}
 }
+
+// gatedProjection counts handled events. The first event of type "gate"
+// signals entered and waits for release, then runs onGate with its ctx.
+type gatedProjection struct {
+	ProjectionBase
+
+	entered chan struct{}
+	release chan struct{}
+	onGate  func(ctx context.Context)
+	handled atomic.Int64
+}
+
+func newGatedProjection() *gatedProjection {
+	return &gatedProjection{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (p *gatedProjection) Topics() []string { return nil }
+
+func (p *gatedProjection) HandleEvent(ctx context.Context, evt Event) error {
+	if evt.Type == "gate" {
+		close(p.entered)
+		<-p.release
+		if p.onGate != nil {
+			p.onGate(ctx)
+		}
+	}
+	p.handled.Add(1)
+	return nil
+}
+
+// fillQueue dispatches events until the single worker's queue is full.
+func fillQueue(pm *ProjectionManager) int {
+	n := cap(pm.workers[0]) - len(pm.workers[0])
+	for range n {
+		pm.dispatch(context.Background(), Event{Type: "fill", AggregateID: "a"})
+	}
+	return n
+}
+
+func TestProjectionManager_FullQueueAppliesBackpressure(t *testing.T) {
+	pm := NewProjectionManagerWithConfig(1, 1)
+	proj := newGatedProjection()
+	pm.Register(proj)
+	pm.Start()
+
+	pm.dispatch(context.Background(), Event{Type: "gate", AggregateID: "a"})
+	<-proj.entered
+	filled := fillQueue(pm)
+
+	overflow := make(chan struct{})
+	go func() {
+		pm.dispatch(context.Background(), Event{Type: "overflow", AggregateID: "a"})
+		close(overflow)
+	}()
+
+	close(proj.release)
+	<-overflow
+	pm.Stop()
+
+	assert.Equal(t, int64(filled+2), proj.handled.Load(), "the overflow event waits for room instead of being dropped")
+}
+
+func TestProjectionManager_NestedDispatchOnFullQueueDoesNotBlock(t *testing.T) {
+	pm := NewProjectionManagerWithConfig(1, 1)
+	proj := newGatedProjection()
+	proj.onGate = func(ctx context.Context) {
+		// The handler's own queue is full; blocking here would deadlock.
+		pm.dispatch(ctx, Event{Type: "nested", AggregateID: "a"})
+	}
+	pm.Register(proj)
+	pm.Start()
+
+	pm.dispatch(context.Background(), Event{Type: "gate", AggregateID: "a"})
+	<-proj.entered
+	filled := fillQueue(pm)
+
+	close(proj.release)
+	pm.Stop()
+
+	assert.Equal(t, int64(filled+1), proj.handled.Load(), "the nested event is dropped, everything else is handled")
+}
+
+func TestProjectionManager_NoEventIsStrandedByStop(t *testing.T) {
+	pm := NewProjectionManagerWithConfig(4, 1)
+	proj := &noOpProjection{}
+	pm.Register(proj)
+	pm.Start()
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range 200 {
+				pm.dispatch(context.Background(), Event{Type: "e", AggregateID: fmt.Sprintf("%d-%d", i, j)})
+			}
+		}()
+	}
+
+	pm.Stop()
+	wg.Wait()
+
+	for i, ch := range pm.workers {
+		assert.Zero(t, len(ch), "worker %d has events queued after Stop", i)
+	}
+}

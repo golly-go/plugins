@@ -837,14 +837,18 @@ func TestProjection_ErrorMidBatchStopsAndKeepsPosition(t *testing.T) {
 	assert.EqualValues(t, 6, p.Position(ctx))
 }
 
-func TestProjection_QueueFullDropsAndLogs(t *testing.T) {
+// A full queue blocks ordinary dispatchers (see
+// TestProjectionManager_FullQueueAppliesBackpressure); only a dispatch from a
+// projection handler, which must not block, drops and logs.
+func TestProjection_QueueFullDropsAndLogsForNestedDispatch(t *testing.T) {
 	lb := captureLog(t)
 	pm := NewProjectionManagerWithConfig(1, 1) // not started: nothing drains the 128-slot queue
 	pm.running.Store(true)
 	t.Cleanup(func() { pm.running.Store(false) })
 
+	handlerCtx := detachForProjections(context.Background())
 	for i := 0; i < minProjectionWorkerBuffer+3; i++ {
-		pm.dispatch(context.Background(), Event{AggregateID: "a"})
+		pm.dispatch(handlerCtx, Event{AggregateID: "a"})
 	}
 	assert.Len(t, pm.workers[0], minProjectionWorkerBuffer)
 	assert.Equal(t, 3, bytes.Count([]byte(lb.String()), []byte("projection queue full")))

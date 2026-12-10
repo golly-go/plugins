@@ -520,12 +520,13 @@ func (eng *Engine) Send(ctx context.Context, events ...Event) {
 	// skipped when nothing is running to consume it
 	var detached context.Context
 	if eng.projections.running.Load() || eng.streams.has() {
-		detached = golly.ToGollyContext(ctx).Detach()
+		detached = detachForProjections(ctx)
 	}
 
 	// Dispatch to projections first (internal)
+	nested := fromProjectionHandler(ctx)
 	for i := range events {
-		eng.projections.dispatchDetached(detached, &events[i])
+		eng.projections.dispatchDetached(detached, nested, &events[i])
 	}
 
 	// Then publish to external streams (Kafka, etc)

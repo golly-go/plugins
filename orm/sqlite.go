@@ -37,7 +37,10 @@ func NewSQLiteConnection(config SQLiteConfig, modelToMigrate ...interface{}) (*g
 
 	golly.DefaultLogger().Tracef("Connecting to sqlite database: %s", connectionString)
 
-	db, _ := gorm.Open(sqlite.Open(connectionString), &gorm.Config{Logger: NewLogger(connectionString, !config.Logger)})
+	db, err := gorm.Open(sqlite.Open(connectionString), &gorm.Config{Logger: NewLogger(connectionString, !config.Logger)})
+	if err != nil {
+		return nil, err
+	}
 
 	if len(modelToMigrate) > 0 {
 		if err := db.AutoMigrate(modelToMigrate...); err != nil {

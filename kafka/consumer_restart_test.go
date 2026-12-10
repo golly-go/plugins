@@ -116,7 +116,7 @@ func (c *failingConsumer) offsets() []int64 {
 func startFakeHandle(t *testing.T, broker *fakeBroker, c Consumer, backoff func(int) time.Duration) (*ConsumerManager, *Subscription) {
 	t.Helper()
 	cm := NewConsumerManager(Config{})
-	cm.ctx, cm.cancel = context.WithCancel(context.Background())
+	cm.begin()
 	cm.running.Store(true)
 	t.Cleanup(func() { _ = cm.Stop() })
 
@@ -250,4 +250,92 @@ func TestUnsubscribeDuringRestartBackoffExitsPromptly(t *testing.T) {
 	require.NoError(t, sub.Stop())
 	assert.Less(t, time.Since(start), time.Second)
 	assert.Zero(t, broker.open.Load(), "client leaked")
+}
+
+// blockingConsumer blocks in Handler on offset blockAt until release is
+// closed or its ctx is done, reporting the ctx error it finished with.
+type blockingConsumer struct {
+	blockAt  int64
+	entered  chan struct{}
+	release  chan struct{}
+	finished chan error
+
+	mu   sync.Mutex
+	seen []int64
+}
+
+func newBlockingConsumer(blockAt int64) *blockingConsumer {
+	return &blockingConsumer{
+		blockAt:  blockAt,
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+		finished: make(chan error, 1),
+	}
+}
+
+func (c *blockingConsumer) Handler(ctx context.Context, m Message) error {
+	c.mu.Lock()
+	c.seen = append(c.seen, m.Offset)
+	c.mu.Unlock()
+
+	if m.Offset != c.blockAt {
+		return nil
+	}
+
+	close(c.entered)
+	select {
+	case <-c.release:
+	case <-ctx.Done():
+	}
+	c.finished <- ctx.Err()
+	return ctx.Err()
+}
+
+func (c *blockingConsumer) SubscribeOptions() SubscribeOptions {
+	return SubscribeOptions{GroupID: "g"}
+}
+
+func (c *blockingConsumer) offsets() []int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]int64(nil), c.seen...)
+}
+
+func TestStopFinishesInFlightRecordAndCommitsIt(t *testing.T) {
+	broker := newFakeBroker(4)
+	c := newBlockingConsumer(1)
+	cm, _ := startFakeHandle(t, broker, c, nil)
+
+	<-c.entered
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- cm.StopContext(context.Background()) }()
+
+	<-cm.ctx.Done() // polling is stopped while offset 1 is in flight
+	close(c.release)
+
+	assert.NoError(t, <-c.finished, "the in-flight handler keeps a live context")
+	require.NoError(t, <-stopped)
+
+	assert.Equal(t, []int64{0, 1}, c.offsets(), "no record is handled after stop")
+	assert.Equal(t, int64(2), broker.committedOffset(), "handled records are committed; 2 and 3 are redelivered")
+	assert.Zero(t, broker.open.Load(), "every client must be closed")
+}
+
+func TestStopContextDeadlineCancelsInFlightHandlers(t *testing.T) {
+	broker := newFakeBroker(4)
+	c := newBlockingConsumer(1)
+	cm, _ := startFakeHandle(t, broker, c, nil)
+
+	<-c.entered
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	assert.ErrorIs(t, cm.StopContext(ctx), context.Canceled)
+	assert.ErrorIs(t, <-c.finished, context.Canceled, "the handler is told to abandon its record")
+
+	cm.wg.Wait()
+	assert.Equal(t, int64(1), broker.committedOffset(), "the abandoned record is not committed")
+	assert.Zero(t, broker.open.Load(), "every client must be closed")
 }

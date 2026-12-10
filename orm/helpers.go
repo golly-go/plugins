@@ -48,7 +48,7 @@ func executeSQL(db *gorm.DB, filePath string) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	content, err := io.ReadAll(file)
 	if err != nil {
@@ -68,24 +68,31 @@ func executeSQL(db *gorm.DB, filePath string) error {
 	return nil
 }
 
-// missingMigrations returns a list of migrations that have not yet been applied.
-func missingMigrations(db *gorm.DB) [][]string {
+// missingMigrations returns the migrations that have not yet been applied as
+// [version, file] pairs. Any error reading the schema_migrations table is
+// returned rather than treated as "nothing to migrate" or "missing".
+func missingMigrations(db *gorm.DB) ([][]string, error) {
 	if err := db.AutoMigrate(&SchemaMigration{}); err != nil {
-		golly.Say("red", "Cannot create schema migrations table: %v", err)
-		return [][]string{}
+		return nil, fmt.Errorf("cannot create schema migrations table: %w", err)
 	}
 
-	files, _ := filepath.Glob(migrationPath + "*.up.sql")
-	var missing [][]string
+	files, err := filepath.Glob(migrationPath + "*.up.sql")
+	if err != nil {
+		return nil, err
+	}
 
+	var missing [][]string
 	for _, file := range files {
 		version := strings.Split(filepath.Base(file), "_")[0]
 
 		var sm SchemaMigration
-		if err := db.Find(&sm, "version = ?", version).Error; err != nil || sm.Version == "" {
+		if err := db.Find(&sm, "version = ?", version).Error; err != nil {
+			return nil, fmt.Errorf("cannot read migration %s: %w", version, err)
+		}
+		if sm.Version == "" {
 			missing = append(missing, []string{version, file})
 		}
 	}
 
-	return missing
+	return missing, nil
 }

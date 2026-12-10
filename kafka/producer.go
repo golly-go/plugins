@@ -141,7 +141,8 @@ func (p *Producer) Stop() error {
 
 	trace("stopping producer - flushing pending messages")
 	if err := p.Flush(flushCtx); err != nil {
-		trace("failed to flush producer during stop: %v", err)
+		// Buffered records are lost once the client closes.
+		golly.DefaultLogger().WithError(err).Errorf("kafka: producer flush failed on stop; undelivered messages are dropped")
 		// Don't return error - still want to close the client
 	}
 

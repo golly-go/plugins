@@ -63,19 +63,27 @@ func (s *Service) Start() error {
 	return nil
 }
 
-// Stop gracefully stops the Kafka consumer service
+// Stop gracefully stops the Kafka consumer service, waiting for in-flight
+// handlers however long they take.
 func (s *Service) Stop() error {
+	return s.StopContext(context.Background())
+}
+
+// StopContext drains the consumers until ctx is done (see
+// ConsumerManager.StopContext), then unblocks Start. golly calls it on
+// application shutdown with the shutdown deadline.
+func (s *Service) StopContext(ctx context.Context) error {
+	var err error
+	if s.consumers != nil {
+		err = s.consumers.StopContext(ctx)
+	}
+
 	// Signal Start() to unblock
 	if s.cancel != nil {
 		s.cancel()
 	}
 
-	// Stop the consumer manager
-	if s.consumers != nil {
-		return s.consumers.Stop()
-	}
-
-	return nil
+	return err
 }
 
 // IsRunning indicates if the service is active
