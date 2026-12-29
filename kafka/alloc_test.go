@@ -163,3 +163,34 @@ func TestProcessRecordAllocs(t *testing.T) {
 		}
 	}
 }
+
+// staticClient returns the same fetch on every poll.
+type staticClient struct{ fetches kgo.Fetches }
+
+func (c staticClient) PollFetches(context.Context) kgo.Fetches             { return c.fetches }
+func (c staticClient) CommitRecords(context.Context, ...*kgo.Record) error { return nil }
+func (c staticClient) Close()                                              {}
+
+func BenchmarkPollProcess(b *testing.B) {
+	quietLogs(b)
+	recs := make([]*kgo.Record, 100)
+	for i := range recs {
+		recs[i] = &kgo.Record{Topic: "orders", Offset: int64(i), Value: []byte("{}")}
+	}
+	h := newBenchHandle("", &nopConsumer{})
+	h.groupID = "g"
+	h.workCtx = context.Background()
+	h.client = staticClient{kgo.Fetches{{Topics: []kgo.FetchTopic{{Topic: "orders", Partitions: []kgo.FetchPartition{{Records: recs}}}}}}}
+	ctx := context.Background()
+	log := h.logger()
+	b.ReportAllocs()
+	for b.Loop() {
+		fetches, err := h.poll(ctx)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, _, err := h.processFetches(ctx, fetches, log); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

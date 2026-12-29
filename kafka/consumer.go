@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,7 +61,8 @@ func (m Message) GetHeader(key string) []byte {
 // Implementations must be safe for concurrent use.
 type Consumer interface {
 	// Handler is called for each message. Return an error to prevent offset commit
-	// and trigger redelivery after restart (at-least-once semantics).
+	// and trigger redelivery after restart (at-least-once semantics). A panic
+	// or runtime.Goexit is treated the same way.
 	Handler(ctx context.Context, msg Message) error
 
 	// SubscribeOptions returns the subscription configuration.
@@ -94,6 +96,9 @@ type consumerHandle struct {
 	// newClient builds this handle's client; run calls it again to restart
 	// the subscription after a handler error.
 	newClient func() (consumerClient, error)
+	// restarts counts restarts since a record was last handled; it sets the
+	// backoff. Only run and the goroutine it is waiting on touch it.
+	restarts int
 	// backoff overrides calculateBackoff (tests only).
 	backoff func(retries int) time.Duration
 
@@ -109,7 +114,67 @@ type consumerHandle struct {
 	done    chan struct{} // closed when run() returns, so unsubscribe can wait for cleanup
 }
 
-// run is the main polling loop for a consumer. It continuously polls Kafka for messages,
+// run consumes until ctx is done. A panic or runtime.Goexit anywhere in the
+// consume loop restarts the subscription, so it never ends unannounced.
+func (h *consumerHandle) run(ctx context.Context) error {
+	defer h.isolate(h.closeClient)
+
+	log := h.logger()
+	log.Tracef("consumer starting (topics=%s group=%s)", h.topicList(), h.groupID)
+
+	for {
+		var err error
+		if h.isolate(func() { err = h.consume(ctx) }) {
+			return err
+		}
+
+		h.isolate(h.closeClient)
+		h.restarts++
+		backoff := h.retryBackoff(h.restarts - 1)
+		log.Errorf("consumer crashed, restarting subscription in %v (topics=%s group=%s attempt=%d)",
+			backoff, h.topicList(), h.groupID, h.restarts)
+
+		if err := sleepCtx(ctx, backoff); err != nil {
+			return err
+		}
+	}
+}
+
+// isolate runs fn on its own goroutine, the only way to outlive a
+// runtime.Goexit, and waits for it. It logs a panic or Goexit and reports
+// whether fn returned normally.
+func (h *consumerHandle) isolate(fn func()) (returned bool) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if returned {
+				return
+			}
+			cause := "runtime.Goexit"
+			if v := recover(); v != nil {
+				cause = "panic: " + panicText(v)
+			}
+			h.logger().Errorf("consumer %s (topics=%s group=%s)\n%s", cause, h.topicList(), h.groupID, debug.Stack())
+		}()
+		fn()
+		returned = true
+	}()
+	<-done
+	return returned
+}
+
+// panicText describes a recovered value. Anything but an error or a string may
+// be the message itself, so only its type is named.
+func panicText(v any) string {
+	switch v.(type) {
+	case error, string:
+		return fmt.Sprint(v)
+	}
+	return fmt.Sprintf("%T", v)
+}
+
+// consume is the main polling loop for a consumer. It continuously polls Kafka for messages,
 // processes them using the consumer's Handler, and commits offsets after successful processing.
 //
 // A Handler error restarts the subscription: the client is closed without
@@ -117,14 +182,13 @@ type consumerHandle struct {
 // resumes from its last committed offset and the record is redelivered.
 // Groupless subscriptions have no committed offset and resume from
 // StartPosition instead.
-func (h *consumerHandle) run(ctx context.Context) error {
-	defer h.closeClient()
-
+//
+// A poll that returns only partition errors backs off; one that also returns
+// records is processed straight away.
+func (h *consumerHandle) consume(ctx context.Context) error {
 	log := h.logger()
-	log.Tracef("consumer starting (topics=%s group=%s)", h.topicList(), h.groupID)
 
 	retries := 0
-	restarts := 0
 	for {
 		// Check if we should exit
 		if err := ctx.Err(); err != nil {
@@ -135,9 +199,9 @@ func (h *consumerHandle) run(ctx context.Context) error {
 		if h.client == nil {
 			client, err := h.newClient()
 			if err != nil {
-				restarts++
-				backoff := h.retryBackoff(restarts - 1)
-				log.Warnf("restart failed, retrying in %v (attempt=%d): %v", backoff, restarts, err)
+				h.restarts++
+				backoff := h.retryBackoff(h.restarts - 1)
+				log.Warnf("restart failed, retrying in %v (attempt=%d): %v", backoff, h.restarts, err)
 				if err := sleepCtx(ctx, backoff); err != nil {
 					return err
 				}
@@ -155,7 +219,7 @@ func (h *consumerHandle) run(ctx context.Context) error {
 
 			// Handle transient errors with exponential backoff
 			retries++
-			backoff := h.calculateBackoff(retries)
+			backoff := h.retryBackoff(retries)
 			log.Warnf("poll error, retrying in %v: %v", backoff, err)
 
 			if err := sleepCtx(ctx, backoff); err != nil {
@@ -168,10 +232,7 @@ func (h *consumerHandle) run(ctx context.Context) error {
 		retries = 0
 
 		// Process fetched records
-		failed, handled, err := h.processFetches(ctx, fetches, log)
-		if handled > 0 {
-			restarts = 0 // progress was made and committed
-		}
+		failed, _, err := h.processFetches(ctx, fetches, log)
 		if err == nil {
 			continue
 		}
@@ -182,13 +243,12 @@ func (h *consumerHandle) run(ctx context.Context) error {
 		// At-least-once: the failed record was not committed. Drop the
 		// client (its fetch position is past the record) and rejoin from
 		// the last committed offset after a backoff.
-		restarts++
-		backoff := h.retryBackoff(restarts - 1)
+		h.restarts++
+		backoff := h.retryBackoff(h.restarts - 1)
 		log.Warnf("handler error, restarting subscription in %v (topic=%s partition=%d offset=%d attempt=%d): %v",
-			backoff, failed.Topic, failed.Partition, failed.Offset, restarts, err)
+			backoff, failed.Topic, failed.Partition, failed.Offset, h.restarts, err)
 
-		h.client.Close()
-		h.client = nil
+		h.closeClient()
 
 		if err := sleepCtx(ctx, backoff); err != nil {
 			return err
@@ -208,15 +268,19 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// poll fetches messages from Kafka with a timeout.
+// poll fetches messages from Kafka with a timeout. It returns an error only
+// when the fetch holds no records: the client is already positioned past any
+// it returned, so dropping them because another partition failed would let the
+// next commit skip them.
 func (h *consumerHandle) poll(ctx context.Context) (kgo.Fetches, error) {
 	pollCtx, cancel := context.WithTimeout(ctx, pollTimeout)
 	defer cancel()
 
 	fetches := h.client.PollFetches(pollCtx)
 
-	// Check for fetch-level errors
-	if err := fetches.Err(); err != nil {
+	// Check for fetch-level errors. Partition errors that come with records are
+	// left in fetches for processFetches to log.
+	if err := fetches.Err(); err != nil && fetches.NumRecords() == 0 {
 		// Ignore our internal poll timeout - it just means no data
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 			return kgo.Fetches{}, nil
@@ -239,18 +303,33 @@ func (h *consumerHandle) processFetches(ctx context.Context, fetches kgo.Fetches
 		return nil, 0, nil
 	}
 
+	// Log partition-level errors
+	fetches.EachError(func(topic string, partition int32, err error) {
+		log.Errorf("partition error (topic=%s partition=%d): %v", topic, partition, err)
+	})
+
+	// However processing ends - error, stop, panic or Goexit - what was
+	// handled is committed.
+	committed := false
+	defer func() {
+		if handled > 0 {
+			h.restarts = 0 // progress was made
+		}
+		if !committed {
+			h.commitHandled(fetches, handled, log)
+		}
+	}()
+
 	// Process all records in the fetch
 	for _, fetch := range fetches {
 		for _, record := range fetch.Topics {
 			for _, partition := range record.Partitions {
 				for _, r := range partition.Records {
 					if err := ctx.Err(); err != nil {
-						h.commitHandled(fetches, handled, log)
 						return nil, handled, err
 					}
 					if err := h.processRecord(h.workCtx, r); err != nil {
 						// On error, we stop processing this batch to preserve offset order
-						h.commitHandled(fetches, handled, log)
 						return r, handled, err
 					}
 					handled++
@@ -268,27 +347,37 @@ func (h *consumerHandle) processFetches(ctx context.Context, fetches kgo.Fetches
 		}
 	}
 
-	// Log partition-level errors
-	fetches.EachError(func(topic string, partition int32, err error) {
-		log.Errorf("partition error (topic=%s partition=%d): %v", topic, partition, err)
-	})
-
+	committed = true
 	return nil, handled, nil
 }
 
 // commitHandled commits the first n records of fetches (those handled before
-// a failure or stop) so only the unhandled records are redelivered. Error and
-// stop paths only, so the slice allocation is fine.
+// a failure, crash or stop) so only the unhandled records are redelivered.
+//
+// With StartFromLatest it also commits the position of each partition none of
+// whose records were handled: a partition the group has never committed would
+// otherwise restart at the end of the log, past them.
+//
+// Error and stop paths only, so the allocations are fine.
 func (h *consumerHandle) commitHandled(fetches kgo.Fetches, n int, log *golly.Entry) {
-	if h.groupID == "" || n == 0 {
+	if h.groupID == "" {
 		return
 	}
+	latest := h.opts.StartPosition == StartFromLatest
 	done := make([]*kgo.Record, 0, n)
-	fetches.EachRecord(func(r *kgo.Record) {
-		if len(done) < n {
-			done = append(done, r)
+	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+		take := min(n, len(p.Records))
+		done = append(done, p.Records[:take]...)
+		n -= take
+		if latest && take == 0 && len(p.Records) > 0 {
+			// CommitRecords commits Offset+1: the first unhandled record.
+			first := p.Records[0]
+			done = append(done, &kgo.Record{Topic: first.Topic, Partition: first.Partition, Offset: first.Offset - 1, LeaderEpoch: first.LeaderEpoch})
 		}
 	})
+	if len(done) == 0 {
+		return
+	}
 	if err := h.client.CommitRecords(h.workCtx, done...); err != nil {
 		log.Warnf("failed to commit handled offsets: %v", err)
 	}
@@ -296,12 +385,35 @@ func (h *consumerHandle) commitHandled(fetches kgo.Fetches, n int, log *golly.En
 
 // processRecord handles a single Kafka record: converts it to a Message,
 // calls the user's Handler. Offsets are committed in batch by processFetches;
-// on error nothing is committed and run restarts the subscription.
-func (h *consumerHandle) processRecord(ctx context.Context, record *kgo.Record) error {
+// on error the record is not committed and consume restarts the subscription.
+// A panic is returned as an error; a Goexit can only be logged here, and run
+// restarts the subscription.
+func (h *consumerHandle) processRecord(ctx context.Context, record *kgo.Record) (err error) {
+	returned := false
+	defer func() {
+		if !returned {
+			err = h.handlerCrashed(record, recover())
+		}
+	}()
+
 	msg := h.convertRecord(record)
 
 	// At-least-once: do not commit on error; record will be redelivered
-	return h.consumer.Handler(ctx, msg)
+	err = h.consumer.Handler(ctx, msg)
+	returned = true
+	return err
+}
+
+// handlerCrashed logs a Handler that panicked (v is the recovered value) or
+// called runtime.Goexit (v is nil), and returns it as an error.
+func (h *consumerHandle) handlerCrashed(record *kgo.Record, v any) error {
+	cause := "runtime.Goexit"
+	if v != nil {
+		cause = "panic: " + panicText(v)
+	}
+	h.logger().Errorf("handler %s (topic=%s partition=%d offset=%d group=%s)\n%s",
+		cause, record.Topic, record.Partition, record.Offset, h.groupID, debug.Stack())
+	return fmt.Errorf("handler %s", cause)
 }
 
 // convertRecord transforms a kgo.Record into our Message type.
@@ -338,13 +450,12 @@ func (h *consumerHandle) retryBackoff(retries int) time.Duration {
 	return h.calculateBackoff(retries)
 }
 
-// closeClient safely closes the Kafka client and handles panics.
+// closeClient closes and drops the client, if any. It is dropped first so a
+// panic in Close can't leave it to be reused.
 func (h *consumerHandle) closeClient() {
-	if r := recover(); r != nil {
-		golly.DefaultLogger().Errorf("[kafka] panic in consumer (topics=%s group=%s): %v", h.topicList(), h.groupID, r)
-	}
-	if h.client != nil {
-		h.client.Close()
+	if client := h.client; client != nil {
+		h.client = nil
+		client.Close()
 	}
 }
 
