@@ -41,6 +41,9 @@ func NewProducer(client *kgo.Client, config Config) *Producer {
 	}
 }
 
+// PublishRaw queues record on topic and returns; delivery failures are logged.
+// Cancelling ctx (or record.Context) does not stop delivery, so a publish waits
+// for space in a full buffer regardless of the caller's context.
 func (p *Producer) PublishRaw(ctx context.Context, topic string, record *kgo.Record) {
 	tp := p.topicName(topic)
 
@@ -52,8 +55,20 @@ func (p *Producer) PublishRaw(ctx context.Context, topic string, record *kgo.Rec
 
 	// Use async Produce to allow franz-go to batch messages efficiently.
 	// The client handles internal synchronization and buffering.
-	p.client.Produce(ctx, record, logDelivery)
+	record.Context = detach(record.Context) // franz-go checks this one too
+	p.client.Produce(detach(ctx), record, logDelivery)
 
+}
+
+// detach keeps ctx's values but drops its cancellation: franz-go fails buffered
+// records whose context is done, losing a message published as a request ends.
+// context.WithoutCancel rather than golly's Detach: only franz-go reads this
+// context afterwards, and it allocates less.
+func detach(ctx context.Context) context.Context {
+	if ctx == nil || ctx.Done() == nil {
+		return ctx
+	}
+	return context.WithoutCancel(ctx)
 }
 
 // topicName returns the broker topic for topic, applying TopicPrefix once per
@@ -71,14 +86,9 @@ func (p *Producer) topicName(topic string) string {
 	return tp.(string)
 }
 
-// Publish sends a message to the given topic synchronously, waiting for broker acknowledgment.
-// The payload is JSON-encoded automatically. If a key generation function is configured,
-// it will be used to generate the message key.
-//
-// This method blocks until the message is acknowledged by Kafka or an error occurs.
-// For async publishing with manual concurrency control, manage goroutines in your application layer.
-// Publish sends a message to the given topic. It uses franz-go's internal
-// batching and buffering for high performance.
+// Publish JSON-encodes payload and queues it on topic, keyed by KeyFunc if one
+// is configured. It does not wait for the broker: delivery failures are logged,
+// and the returned error only reports encoding. See PublishRaw for ctx.
 func (p *Producer) Publish(ctx context.Context, topic string, payload any) error {
 
 	// Generate key only if KeyFunc is provided
