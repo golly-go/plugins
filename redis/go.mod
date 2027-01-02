@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/go-redis/redis/v8 v8.11.5
-	github.com/golly-go/golly v0.9.9
+	github.com/golly-go/golly v0.9.10
 )
 
 require (

@@ -6,7 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/glebarez/sqlite v1.11.0
-	github.com/golly-go/golly v0.9.9
+	github.com/golly-go/golly v0.9.10
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/spf13/cobra v1.10.1

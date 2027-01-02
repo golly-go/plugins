@@ -20,8 +20,8 @@ github.com/go-sql-driver/mysql v1.5.0/go.mod h1:DCzpHaOWr8IXmIStZouvnhqoel9Qv2LB
 github.com/go-viper/mapstructure/v2 v2.4.0 h1:EBsztssimR/CONLSZZ04E8qAkxNYq4Qp9LvH92wZUgs=
 github.com/go-viper/mapstructure/v2 v2.4.0/go.mod h1:oJDH3BJKyqBA2TXFhDsKDGDTlndYOZ6rGS0BRZIxGhM=
 github.com/golang-sql/civil v0.0.0-20190719163853-cb61b32ac6fe/go.mod h1:8vg3r2VgvsThLBIFL93Qb5yWzgyZWhEmBwUJWevAkK0=
-github.com/golly-go/golly v0.9.9 h1:s+O7LWwgIpGLnIWYeQn42klj703le67zm7RuwlxsktQ=
-github.com/golly-go/golly v0.9.9/go.mod h1:2BPJp1rWLNqrx/l++Ge+oLand6BFQJ5zmapuenKuoSc=
+github.com/golly-go/golly v0.9.10 h1:7RWw4qts2LcCfiD02/XlXdq2hkyv4E54RgMqsWiWeyg=
+github.com/golly-go/golly v0.9.10/go.mod h1:2BPJp1rWLNqrx/l++Ge+oLand6BFQJ5zmapuenKuoSc=
 github.com/golly-go/plugins/eventsource v0.0.0-20261214232743-b20272551e0e h1:mF4kHWk7aOcKB8+WbPFlkcQSqplTyWpC8AZtif8ARqA=
 github.com/golly-go/plugins/eventsource v0.0.0-20261214232743-b20272551e0e/go.mod h1:8jCE/PhniVzW7hPyM0XLiP8xfKCr0ZQwrofuRfI6kZQ=
 github.com/golly-go/plugins/orm v0.0.0-20261214232743-b20272551e0e h1:9yzIxZzR4RuZZOzK4spzJn5pYdHms04brlKCNQSkHbw=

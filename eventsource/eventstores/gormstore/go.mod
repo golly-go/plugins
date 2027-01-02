@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.27.5
 
 require (
-	github.com/golly-go/golly v0.9.9
+	github.com/golly-go/golly v0.9.10
 	github.com/golly-go/plugins/eventsource v0.0.0-20261214232743-b20272551e0e
 	github.com/golly-go/plugins/orm v0.0.0-20261214232743-b20272551e0e
 	github.com/google/uuid v1.6.0

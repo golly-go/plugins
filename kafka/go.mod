@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.27.5
 
 require (
-	github.com/golly-go/golly v0.9.9
+	github.com/golly-go/golly v0.9.10
 	github.com/segmentio/encoding v0.5.3
 	github.com/stretchr/testify v1.11.1
 	github.com/twmb/franz-go v1.20.1

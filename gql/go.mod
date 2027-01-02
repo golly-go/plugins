@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.27.5
 
 require (
-	github.com/golly-go/golly v0.9.9
+	github.com/golly-go/golly v0.9.10
 	github.com/graphql-go/graphql v0.8.2-0.20250728114051-fd7999201870
 )
 
